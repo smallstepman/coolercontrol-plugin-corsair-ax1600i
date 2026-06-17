@@ -1,55 +1,25 @@
 # CoolerControl Service Plugin Manifest
 
 # The unique name to register the service under. *required
-#
-id = "custom-device"
+id = "corsair-psu"
 
 # The service type. Either "device" or "integration". *required
-# Device services are expected to expose a Unix Domain Socket (UDS) or TCP socket for communication.
-#
 type = "device"
 
-# The version of your plugin that will be displayed in the UI. (Optional)
-# This helps users know whether the plugin is up-to-date or not.
+# The version of your plugin that will be displayed in the UI.
 version = "0.1.0"
 
-# Your Plugin's homepage URL that will be linked in the UI. (optional)
-# Helpful for updating, submitting issues, and accessing your plugin's documentation.
-url = "https://gitlab.com/coolercontrol/cc-plugin-custom-device"
+# Your Plugin's homepage URL that will be linked in the UI.
+url = "https://gitlab.com/coolercontrol/cc-plugin-corsair-psu"
 
-# A service description to display to users. (optional)
-#
-description = "A custom device service where users can use shell commands to monitor and control their devices."
+# A service description to display to users.
+description = "Corsair iSeries PSU monitoring and fan control (AX1600i, etc.)"
 
-# Service connection address (optional)
-# Device services expose a Unix Domain Socket (UDS) or TCP socket for communication.
-# For UDS, use a path like "/run/service_name.sock".
-# For TCP, use an address:port like "127.0.0.1:1234" or "::1:1234".
-#
-# Integration services often connect to CoolerControl's REST API, and do not have their own socket.
-# If this is a device service, and this is blank, CoolerControl will use
-# the default socket path of "/run/coolercontrol-plugin-{SERVICE_ID}.sock".
-#
-address = "/tmp/custom-device.sock"
+# Service connection address
+address = "/tmp/corsair-psu.sock"
 
-# Path to the service executable. (optional)
-# If you specify only the filename, the executable is expected to be in the same plugin directory as this manifest.toml.
-# If it is located elsewhere, use an absolute path. Ensure it has execute permissions (chmod +x).
-# If this is commented out, then CoolerControl will not manage the service and assume it is managed by other means (systemd, etc).
-#
-executable = "custom-device"
+# Path to the service executable.
+executable = "corsair-psu"
 
-# command-line arguments to pass to the executable. (optional)
-#
-#args = "--arg1 --arg2"
-
-# Environment variables to pass to the service executable. (optional)
-#
-#envs = "ENV1=value1 ENV2=value2"
-
-# Setting this to true will run the service as a system service, i.e., with root privileges. (optional)
-# This is required for device services to be able to write to raw devices.
-# This is not required for integration services; setting this to false will run the service as the cc-plugin-user, 
-# which has restricted privileges.
-#
-privileged = false
+# This is required for device services to be able to access USB devices.
+privileged = true

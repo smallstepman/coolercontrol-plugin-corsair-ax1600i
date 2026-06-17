@@ -1,17 +1,14 @@
-mod config;
-mod executor;
+mod psu;
 mod service;
 
 use crate::device_service::v1::device_service_server::DeviceServiceServer;
-use crate::service::CustomDeviceService;
+use crate::service::PsuService;
 use anyhow::Result;
-use clap::Parser;
 use log::{LevelFilter, error, info};
 use std::str::FromStr;
 use systemd_journal_logger::{JournalLog, connected_to_journal};
 use tokio::net::UnixListener;
-use tokio::signal;
-use tokio::signal::unix::SignalKind;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tonic::codegen::tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Server;
@@ -31,25 +28,28 @@ pub mod device_service {
     }
 }
 
-/// A CoolerControl Device Service Plugin
-#[derive(Parser, Debug)]
-#[clap(version, about, long_about = None)]
-struct Args {
-    /// Enable debug logging
-    #[clap(short, long)]
-    debug: bool,
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let run_token = setup_termination_signals();
     setup_logging()?;
     info!("Starting {SERVICE_ID} v{VERSION}");
-    let service = CustomDeviceService::load_from_config_json()?;
 
-    // The default socket path for device services requires privileged access. Using the following
-    // will work for both privileged and non-privileged services.
-    // Make sure it's also correct in the manifest.toml
+    let context = rusb::Context::new()?;
+    let psus = psu::Psu::discover_all(&context);
+
+    if psus.is_empty() {
+        error!("No Corsair iSeries PSU devices found (vendor=0x1b1c, product=0x1c11)");
+        return Err(anyhow::anyhow!("No PSU devices found"));
+    }
+
+    info!("Found {} PSU(s). Initializing...", psus.len());
+
+    for psu in &psus {
+        psu.setup_dongle();
+    }
+
+    let service = PsuService::new(psus.clone());
+
     let uds_path = format!("/tmp/{SERVICE_ID}.sock");
     cleanup_uds(&uds_path).await;
     let uds = match UnixListener::bind(&uds_path) {
@@ -57,7 +57,7 @@ async fn main() -> Result<()> {
         Err(err) => {
             error!(
                 "Failed to bind to socket: {uds_path}. If using privileged access, \
-                make sure the service is running as root."
+                 make sure the service is running as root."
             );
             return Err(err.into());
         }
@@ -65,98 +65,70 @@ async fn main() -> Result<()> {
     let uds_stream = UnixListenerStream::new(uds);
     let (health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
-        .set_serving::<DeviceServiceServer<CustomDeviceService>>()
+        .set_serving::<DeviceServiceServer<PsuService>>()
         .await;
+
+    // Release PSUs on shutdown
+    let psus_for_release = psus;
+    let shutdown_token = run_token.clone();
+    tokio::spawn(async move {
+        shutdown_token.cancelled().await;
+        for psu in psus_for_release {
+            psu.release();
+        }
+        info!("Released all PSU devices");
+    });
+
     Server::builder()
         .add_service(DeviceServiceServer::new(service))
         .add_service(health_service)
         .serve_with_incoming_shutdown(uds_stream, run_token.cancelled())
         .await?;
+
     cleanup_uds(&uds_path).await;
 
-    // TCP setup (different from above UDS):
-    // Server::builder()
-    //     .add_service(DeviceServiceServer::new(service))
-    //     .serve_with_shutdown("127.0.0.1:11988".parse().unwrap(), run_token.cancelled())
-    //     .await?;
-
     Ok(())
 }
 
-/// The CoolerControl daemon will pass the current daemon's log level as an environment variable.
-/// If it is not set, it will default to Info.
 fn setup_logging() -> Result<()> {
-    let args: Args = Args::parse();
-    let log_level = if args.debug {
-        LevelFilter::Debug
-    } else if let Ok(log_lvl) = std::env::var(ENV_CC_LOG) {
-        LevelFilter::from_str(&log_lvl).unwrap_or(LevelFilter::Info)
-    } else {
-        LevelFilter::Info
-    };
+    let log_level = std::env::var(ENV_CC_LOG).unwrap_or_else(|_| "info".to_string());
+    let filter = LevelFilter::from_str(&log_level).unwrap_or(LevelFilter::Info);
     if connected_to_journal() {
-        JournalLog::new()?
-            .with_extra_fields(vec![("VERSION", VERSION)])
-            .install()?;
-        log::set_max_level(log_level);
+        if let Ok(logger) = JournalLog::new() {
+            let _ = logger.install();
+        }
     } else {
-        env_logger::Builder::new().filter_level(log_level).init();
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(log_level))
+            .format_target(false)
+            .init();
     }
+    log::set_max_level(filter);
     Ok(())
 }
 
-/// Sets up signal handlers for termination and interrupt signals,
-/// and returns a `CancellationToken` that is triggered when any of
-/// those signals are received, allowing the caller to handle the
-/// signal gracefully.
-///
-/// # Errors
-///
-/// This function returns an error if there is a problem setting up
-/// the signal handlers.
 fn setup_termination_signals() -> CancellationToken {
     let run_token = CancellationToken::new();
-    let ctrl_c = async {
-        signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl+C handler");
-    };
-    let sigterm = async {
-        signal::unix::signal(SignalKind::terminate())
-            .expect("failed to install signal handler")
-            .recv()
-            .await;
-    };
-    let sigint = async {
-        signal::unix::signal(SignalKind::interrupt())
-            .expect("failed to install signal handler")
-            .recv()
-            .await;
-    };
-    let sigquit = async {
-        signal::unix::signal(SignalKind::quit())
-            .expect("failed to install signal handler")
-            .recv()
-            .await;
-    };
-    let sig_run_token = run_token.clone();
-    tokio::task::spawn(async move {
-        tokio::select! {
-            () = ctrl_c => {},
-            () = sigterm => {},
-            () = sigint => {},
-            () = sigquit => {},
+
+    tokio::spawn({
+        let run_token = run_token.clone();
+        async move {
+            let mut term = signal(SignalKind::terminate()).unwrap();
+            let mut interrupt = signal(SignalKind::interrupt()).unwrap();
+            tokio::select! {
+                _ = term.recv() => {
+                    info!("Received SIGTERM");
+                }
+                _ = interrupt.recv() => {
+                    info!("Received SIGINT");
+                }
+            }
+            run_token.cancel();
         }
-        sig_run_token.cancel();
-        info!("Shutting down");
     });
+
     run_token
 }
 
-/// Cleanup the UDS file if it exists
-///
-/// If a system goes down unexpectedly, an existing file can block a service restart
-/// from binding to it again.
 async fn cleanup_uds(uds_path: &str) {
     let _ = tokio::fs::remove_file(uds_path).await;
 }
